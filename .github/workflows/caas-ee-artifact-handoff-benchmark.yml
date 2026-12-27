@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CAAS_EE_REGISTRY_IMAGE: localhost:5000/caas-ee
+  CAAS_EE_REGISTRY_IMAGE: 127.0.0.1:5000/caas-ee
   CONTAINER_TOOL: docker
 
 jobs:
@@ -29,7 +29,13 @@ jobs:
       - name: Start a disposable registry
         run: |
           docker run -d --name caas-ee-registry -p 127.0.0.1:5000:5000 registry:3
-          curl --fail --retry 8 --retry-connrefused --retry-delay 1 http://localhost:5000/v2/
+          curl --noproxy '*' --fail --retry 12 --retry-all-errors --retry-delay 1 --max-time 4 \
+            http://127.0.0.1:5000/v2/ || { docker logs caas-ee-registry; exit 1; }
+      - name: Verify loopback registry push and inspection
+        run: |
+          tar -cf - --files-from=/dev/null | docker import - 127.0.0.1:5000/probe:benchmark
+          docker push 127.0.0.1:5000/probe:benchmark
+          docker buildx imagetools inspect 127.0.0.1:5000/probe:benchmark
       - name: Build and publish the execution image
         run: |
           docker() {
@@ -73,7 +79,8 @@ jobs:
           tar -xf "$RUNNER_TEMP/ee-registry.tar" -C "$RUNNER_TEMP/ee-registry"
           docker run -d --name caas-ee-registry -p 127.0.0.1:5000:5000 \
             -v "$RUNNER_TEMP/ee-registry:/var/lib/registry" registry:3
-          curl --fail --retry 8 --retry-connrefused --retry-delay 1 http://localhost:5000/v2/
+          curl --noproxy '*' --fail --retry 12 --retry-all-errors --retry-delay 1 --max-time 4 \
+            http://127.0.0.1:5000/v2/ || { docker logs caas-ee-registry; exit 1; }
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376  # v1.15.2
         with:
           version: v0.31.0
@@ -100,3 +107,32 @@ jobs:
           kubectl run ee-probe --image=localhost/osac-aap:it --image-pull-policy=Never --restart=Never --command -- ansible-playbook --version
           kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/ee-probe --timeout=120s
           kubectl logs ee-probe
+
+  public-transfer:
+    name: Measure public GHCR pull and Kind load
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376  # v1.15.2
+        with:
+          version: v0.31.0
+          kubectl_version: v1.35.0
+          install_only: true
+      - name: Create a disposable Kind cluster
+        run: kind create cluster --name caas-ee-public --kubeconfig "$RUNNER_TEMP/caas-ee-public.kubeconfig"
+      - name: Measure the existing public execution image
+        env:
+          KIND_CLUSTER_NAME: caas-ee-public
+          PUBLIC_EE: ghcr.io/osac-project/osac-aap@sha256:20ed20930d231bea6686146b1022dfc86a1f7ccd01f0584b4738ed4346a035f6
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/caas-ee-public.kubeconfig"
+          started=$SECONDS
+          docker pull --platform linux/amd64 "$PUBLIC_EE"
+          docker tag "$PUBLIC_EE" localhost/osac-aap:it
+          pulled=$SECONDS
+          make -C tests/integration/caas _ee-image-load
+          printf 'Public execution image GHCR pull: %s s\nPublic execution image Kind load: %s s\nPublic execution image pull and Kind load: %s s\n' \
+            "$((pulled - started))" "$((SECONDS - pulled))" "$((SECONDS - started))" | tee -a "$GITHUB_STEP_SUMMARY"

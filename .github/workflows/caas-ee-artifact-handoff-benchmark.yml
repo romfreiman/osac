@@ -1,0 +1,102 @@
+---
+name: CaaS execution image artifact handoff benchmark
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches: [caas-ee-cache-benchmark]
+
+permissions:
+  contents: read
+
+env:
+  CAAS_EE_REGISTRY_IMAGE: localhost:5000/caas-ee
+  CONTAINER_TOOL: docker
+
+jobs:
+  publish:
+    name: Build the image and export the registry artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preload the CaaS UBI base
+        run: |
+          docker pull ghcr.io/osac-project/ubi10:10.3
+          docker tag ghcr.io/osac-project/ubi10:10.3 registry.access.redhat.com/ubi10:10.3
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5  # v4.1.0
+      - name: Start a disposable registry
+        run: |
+          docker run -d --name caas-ee-registry -p 127.0.0.1:5000:5000 registry:3
+          curl --fail --retry 8 --retry-connrefused --retry-delay 1 http://localhost:5000/v2/
+      - name: Build and publish the execution image
+        run: |
+          docker() {
+            if [[ "$1" == build ]]; then
+              shift
+              command docker buildx build --cache-from type=gha,scope=caas-ee-v1,timeout=2m "$@"
+            else
+              command docker "$@"
+            fi
+          }
+          export -f docker
+          bash tests/integration/caas/scripts/build-ee-image.sh --publish "$PWD"
+      - name: Export the registry contents
+        run: docker exec caas-ee-registry tar -cf - -C /var/lib/registry . > "$RUNNER_TEMP/ee-registry.tar"
+      - name: Upload the image registry artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: ee-registry
+          path: ${{ runner.temp }}/ee-registry.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  consume:
+    name: Pull and load the artifact on a fresh runner
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the image registry artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: ee-registry
+          path: ${{ runner.temp }}
+      - name: Start a registry with the downloaded image
+        run: |
+          mkdir "$RUNNER_TEMP/ee-registry"
+          tar -xf "$RUNNER_TEMP/ee-registry.tar" -C "$RUNNER_TEMP/ee-registry"
+          docker run -d --name caas-ee-registry -p 127.0.0.1:5000:5000 \
+            -v "$RUNNER_TEMP/ee-registry:/var/lib/registry" registry:3
+          curl --fail --retry 8 --retry-connrefused --retry-delay 1 http://localhost:5000/v2/
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376  # v1.15.2
+        with:
+          version: v0.31.0
+          kubectl_version: v1.35.0
+          install_only: true
+      - name: Create a disposable Kind cluster
+        run: kind create cluster --name caas-ee-registry --kubeconfig "$RUNNER_TEMP/caas-ee-registry.kubeconfig"
+      - name: Measure registry pull and Kind load
+        env:
+          CAAS_EE_USE_ARTIFACT: 'true'
+          KIND_CLUSTER_NAME: caas-ee-registry
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/caas-ee-registry.kubeconfig"
+          started=$SECONDS
+          make -C tests/integration/caas _ee-image-build
+          grep '^AWX execution image pull:' "$GITHUB_STEP_SUMMARY"
+          pulled=$SECONDS
+          make -C tests/integration/caas _ee-image-load
+          printf 'AWX execution image Kind load: %s s\nAWX execution image pull and Kind load: %s s\n' \
+            "$((SECONDS - pulled))" "$((SECONDS - started))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify Ansible runs from the loaded image
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/caas-ee-registry.kubeconfig"
+          kubectl run ee-probe --image=localhost/osac-aap:it --image-pull-policy=Never --restart=Never --command -- ansible-playbook --version
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/ee-probe --timeout=120s
+          kubectl logs ee-probe

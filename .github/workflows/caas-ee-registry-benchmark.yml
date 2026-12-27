@@ -1,0 +1,80 @@
+---
+name: CaaS execution image registry benchmark
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches: [caas-ee-registry-benchmark]
+
+permissions: {}
+
+env:
+  CAAS_EE_REGISTRY_IMAGE: ghcr.io/romfreiman/osac-caas-ee-benchmark
+  CONTAINER_TOOL: docker
+
+jobs:
+  publish:
+    name: Build and publish the benchmark image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preload the CaaS UBI base
+        run: |
+          docker pull ghcr.io/osac-project/ubi10:10.3
+          docker tag ghcr.io/osac-project/ubi10:10.3 registry.access.redhat.com/ubi10:10.3
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish the image
+        run: bash tests/integration/caas/scripts/build-ee-image.sh --publish "$PWD"
+
+  consume:
+    name: Pull and load the artifact on a fresh runner
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376  # v1.15.2
+        with:
+          version: v0.31.0
+          kubectl_version: v1.35.0
+          install_only: true
+      - name: Create a disposable Kind cluster
+        run: kind create cluster --name caas-ee-registry --kubeconfig "$RUNNER_TEMP/caas-ee-registry.kubeconfig"
+      - name: Measure pull and Kind load
+        env:
+          CAAS_EE_USE_ARTIFACT: 'true'
+          KIND_CLUSTER_NAME: caas-ee-registry
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/caas-ee-registry.kubeconfig"
+          started=$SECONDS
+          make -C tests/integration/caas _ee-image-build
+          grep '^AWX execution image pull:' "$GITHUB_STEP_SUMMARY"
+          pulled=$SECONDS
+          make -C tests/integration/caas _ee-image-load
+          printf 'AWX execution image Kind load: %s s\nAWX execution image pull and Kind load: %s s\n' \
+            "$((SECONDS - pulled))" "$((SECONDS - started))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify Ansible runs from the loaded image
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/caas-ee-registry.kubeconfig"
+          kubectl run ee-probe --image=localhost/osac-aap:it --image-pull-policy=Never --restart=Never --command -- ansible-playbook --version
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/ee-probe --timeout=120s
+          kubectl logs ee-probe

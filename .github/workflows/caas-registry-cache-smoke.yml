@@ -1,0 +1,69 @@
+---
+name: CaaS execution image registry cache smoke test
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches: [caas-ee-registry-cache-smoke]
+
+permissions:
+  contents: read
+
+env:
+  EE_REGISTRY_CACHE: 127.0.0.1:5000/caas-ee:buildcache
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the disposable registry
+        run: |
+          docker run -d --name ee-registry -p 127.0.0.1:5000:5000 registry:3
+          curl --noproxy '*' --fail --retry 12 --retry-all-errors --retry-delay 1 --max-time 4 http://127.0.0.1:5000/v2/
+      - name: Export the multi-stage build cache
+        run: |
+          make -C tests/integration/caas _ee-cache-publish \
+            EE_BUILD_CONTEXT="-f $GITHUB_WORKSPACE/.github/registry-cache-smoke.Containerfile $GITHUB_WORKSPACE/.github"
+          curl --noproxy '*' --fail --silent --show-error \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            http://127.0.0.1:5000/v2/caas-ee/manifests/buildcache | \
+            jq -e '.config.mediaType == "application/vnd.buildkit.cacheconfig.v0" and (.layers | length) > 1'
+          docker exec ee-registry tar -cf - -C /var/lib/registry . > "$RUNNER_TEMP/registry-cache.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: registry-cache
+          path: ${{ runner.temp }}/registry-cache.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  import:
+    needs: export
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: registry-cache
+          path: ${{ runner.temp }}
+      - name: Start the registry with the saved BuildKit cache
+        run: |
+          mkdir "$RUNNER_TEMP/registry-cache"
+          tar -xf "$RUNNER_TEMP/registry-cache.tar" -C "$RUNNER_TEMP/registry-cache"
+          docker run -d --name ee-registry -p 127.0.0.1:5000:5000 \
+            -v "$RUNNER_TEMP/registry-cache:/var/lib/registry" registry:3
+          curl --noproxy '*' --fail --retry 12 --retry-all-errors --retry-delay 1 --max-time 4 http://127.0.0.1:5000/v2/
+      - name: Import the registry cache on the fresh runner
+        run: |
+          make -C tests/integration/caas _ee-image-build CONTAINER_TOOL=docker \
+            CAAS_EE_USE_REGISTRY_CACHE=true \
+            EE_BUILD_CONTEXT="-f $GITHUB_WORKSPACE/.github/registry-cache-smoke.Containerfile $GITHUB_WORKSPACE/.github" \
+            2>&1 | tee "$RUNNER_TEMP/cache-import.log"
+          awk '/^#[0-9]+ \[builder .*RUN printf/{step=$1} $2=="CACHED"{hit[$1]=1} END{exit !(step in hit)}' "$RUNNER_TEMP/cache-import.log"
+          docker image inspect localhost/osac-aap:it --format '{{.Id}}'

@@ -140,7 +140,11 @@ prepare: _namespace-check _prepare-check _kubeconfig-check
 	  fi; \
 	  echo 'AWX Git revision verified.'
 	$(MAKE) -j2 _prepare-platform _ee-image-build
-	$(MAKE) _ee-image-load
+	@started=$$SECONDS; \
+	  $(MAKE) _ee-image-load; \
+	  message="AWX execution image Kind load: $$((SECONDS - started)) s"; \
+	  printf '%s\n' "$$message"; \
+	  if [[ -n "$${GITHUB_STEP_SUMMARY:-}" ]]; then printf '%s\n' "$$message" >> "$$GITHUB_STEP_SUMMARY"; fi
 	$(MAKE) _deploy
 	$(MAKE) fixtures
 

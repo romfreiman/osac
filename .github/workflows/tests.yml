@@ -292,6 +292,7 @@ jobs:
           PROJECT_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           JUNIT_REPORT_DIR: ${{ github.workspace }}/it-junit
           EXTRA_VALUES: ${{ inputs.extra_values }}
+          CAAS_EE_USE_ARTIFACT: ${{ runner.arch == 'X64' }}
           EE_BUILD_CACHE: ${{ steps.caas-ee-cache.outcome == 'success' }}
           # The default leg of the Integration Tests workflow alone publishes the shared cache.
           EE_BUILD_CACHE_WRITE: >-
